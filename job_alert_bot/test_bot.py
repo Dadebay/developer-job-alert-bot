@@ -1,11 +1,14 @@
+import sqlite3
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import requests
 
-from .bot import Store, Telegram, format_job, handle_update
+from .bot import Store, Telegram, deliver_pending, format_job, handle_update
+from .matching import matches_filters, same_listing, salary_tmt
 from .sources import Job, matches_developer_job, parse_ayterek_products, parse_business_html
 from .worldwide import WorldwideSource, parse_worldwide_jobs
 
@@ -48,6 +51,9 @@ class SourceTests(unittest.TestCase):
         self.assertFalse(matches_developer_job(job("Кассир", "Знание программы учета")))
         self.assertFalse(matches_developer_job(job("Графический дизайнер", "Знание программ Corel Draw")))
         self.assertFalse(matches_developer_job(job("Требуется курьер", "Работа с мобильным приложением")))
+        self.assertFalse(matches_developer_job(job("Business Development Manager", "Grow sales")))
+        self.assertFalse(matches_developer_job(job("Sales associate", "Uses React dashboard")))
+        self.assertTrue(matches_developer_job(job("Software engineer", "Build web products")))
 
     def test_worldwide_results_use_app_fields_and_reject_other_domains(self):
         today = datetime.now(timezone.utc).date().isoformat()
@@ -76,6 +82,136 @@ class SourceTests(unittest.TestCase):
 
 
 class StoreTests(unittest.TestCase):
+    def test_migrates_existing_subscribers_and_jobs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "jobs.sqlite3"
+            db = sqlite3.connect(path)
+            db.executescript("""
+                CREATE TABLE chats(chat_id INTEGER PRIMARY KEY, active INTEGER NOT NULL DEFAULT 1,
+                    region TEXT NOT NULL DEFAULT 'turkmenistan');
+                CREATE TABLE jobs(source TEXT, source_id TEXT, title TEXT, description TEXT,
+                    url TEXT, posted_at TEXT, price TEXT, location TEXT, company TEXT,
+                    found_at TEXT, source_label TEXT, PRIMARY KEY(source, source_id));
+                INSERT INTO chats(chat_id, active, region) VALUES(123, 1, 'worldwide');
+            """)
+            db.close()
+            store = Store(path)
+            self.assertEqual(store.region(123), "worldwide")
+            self.assertEqual(store.filters(123), ("", "", False, 0))
+            self.assertIsNone(store.digest_hour(123))
+            store.db.close()
+
+    def test_filters_and_duplicates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "jobs.sqlite3")
+            local = Job("ayterek", "1", "React Developer", "Build apps",
+                        "https://ayterek.com/tk/product/1", "2026-11-25",
+                        price="4 000 TMT", location="Aşgabat", company="Acme")
+            copy = Job("business", "2", "React developer", "Build apps",
+                       "https://business.com.tm/tm/work/2", "2026-11-25",
+                       price="4 000 TMT", location="Aşgabat", company="ACME")
+            remote = Job("worldwide", "3", "Flutter Developer", "Build mobile apps",
+                         "https://www.linkedin.com/jobs/view/3", "2026-11-25",
+                         location="Remote", company="Different", remote=True)
+            self.assertTrue(same_listing(local, copy))
+            self.assertEqual(store.save_jobs([local, copy, remote]), 2)
+            self.assertEqual(salary_tmt("4 000 TMT"), 4000)
+            self.assertEqual(salary_tmt("4000.00 TMT"), 4000)
+            self.assertFalse(matches_filters(remote, "", "", False, 5000))
+            self.assertTrue(matches_filters(local, "React", "Ashgabat", False, 0))
+            store.subscribe(123)
+            store.set_region(123, "both")
+            store.set_filter(123, "keywords", "Flutter")
+            store.set_filter(123, "remote_only", 1)
+            self.assertEqual(store.pending(123), [remote])
+            store.set_filter(123, "min_salary_tmt", 5000)
+            self.assertEqual(store.pending(123), [])
+            store.clear_filters(123)
+            self.assertEqual(len(store.pending(123)), 2)
+            store.db.close()
+
+    def test_digest_and_bookmark_buttons(self):
+        class FakeTelegram:
+            def __init__(self):
+                self.messages = []
+                self.answered = []
+                self.edits = []
+
+            def message(self, chat_id, text, url="", buttons=None):
+                self.messages.append((chat_id, text, url, buttons))
+
+            def answer_callback(self, callback_id):
+                self.answered.append(callback_id)
+
+            def edit_job_buttons(self, chat_id, message_id, job, saved, hidden):
+                self.edits.append((chat_id, message_id, job, saved, hidden))
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "jobs.sqlite3")
+            job = Job("business", "42", "React Developer", "Build apps",
+                      "https://business.com.tm/tm/work/42", "2026-11-25")
+            store.save_jobs([job])
+            store.subscribe(123)
+            telegram = FakeTelegram()
+            callback = lambda action: {"callback_query": {
+                "id": f"cb-{action}", "data": f"{action}:business:42",
+                "message": {"message_id": 10, "chat": {"id": 123, "type": "private"}}}}
+            handle_update(callback("save"), store, telegram)
+            self.assertEqual(store.bookmarked_jobs(123, "saved"), [job])
+            self.assertTrue(telegram.edits[-1][3])
+            handle_update(callback("hide"), store, telegram)
+            self.assertEqual(store.latest(5, "turkmenistan", 123), [])
+            self.assertEqual(store.bookmarked_jobs(123, "hidden"), [job])
+            handle_update(callback("restore"), store, telegram)
+            self.assertEqual(store.bookmarked_jobs(123, "hidden"), [])
+            store.set_digest_hour(123, datetime.now(ZoneInfo("Asia/Ashgabat")).hour)
+            deliver_pending(store, telegram)
+            self.assertEqual(len(telegram.messages), 0)  # Hidden job was already marked sent.
+            newer = Job("business", "43", "Flutter Developer", "Build apps",
+                        "https://business.com.tm/tm/work/43", "2026-11-25")
+            store.save_jobs([newer])
+            store.mark_digest(123, "")
+            deliver_pending(store, telegram)
+            self.assertEqual(len(telegram.messages), 1)
+            self.assertIn("Günlük iş özeti", telegram.messages[0][1])
+            self.assertIn("Flutter Developer", telegram.messages[0][1])
+            deliver_pending(store, telegram)
+            self.assertEqual(len(telegram.messages), 1)
+            self.assertEqual(store.pending(123), [])
+            store.db.close()
+
+    def test_filter_and_digest_commands_change_only_one_chat(self):
+        class FakeTelegram:
+            def __init__(self):
+                self.messages = []
+
+            def message(self, chat_id, text, url="", buttons=None):
+                self.messages.append((chat_id, text))
+
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "jobs.sqlite3")
+            store.subscribe(123)
+            store.subscribe(456)
+            telegram = FakeTelegram()
+            def command(text):
+                handle_update({"message": {"chat": {"id": 123, "type": "private"},
+                                           "text": text}}, store, telegram)
+
+            command("/filter tech React,Flutter")
+            command("/filter city Aşgabat")
+            command("/filter remote on")
+            command("/filter salary 5000")
+            command("/digest 09:00")
+            self.assertEqual(store.filters(123), ("React,Flutter", "Aşgabat", True, 5000))
+            self.assertEqual(store.filters(456), ("", "", False, 0))
+            self.assertEqual(store.digest_hour(123), 9)
+            self.assertIsNone(store.digest_hour(456))
+            command("/filter clear")
+            command("/digest off")
+            self.assertEqual(store.filters(123), ("", "", False, 0))
+            self.assertIsNone(store.digest_hour(123))
+            self.assertTrue(any("Filtre kaydedildi" in text for _, text in telegram.messages))
+            store.db.close()
     def test_restart_does_not_resend_a_sent_job(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "jobs.sqlite3"

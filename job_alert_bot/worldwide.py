@@ -58,6 +58,7 @@ def parse_worldwide_jobs(data: dict, days: int = 7) -> list[Job]:
             location=clean(item.get("location")),
             company=clean(item.get("company")),
             source_label=clean(item.get("source")) or parsed.hostname,
+            remote=bool(item.get("remote")),
         )
         if matches_developer_job(job):
             seen_urls.add(url)

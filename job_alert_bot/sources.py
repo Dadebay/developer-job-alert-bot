@@ -32,6 +32,18 @@ DEVELOPER_RE = re.compile(
     r"\b(?:программист\w*|разработчик\w*)\b|"
     r"\b(?:işläp\s+düz\w*|programma\s+düz\w*)\b)"
 )
+ROLE_RE = re.compile(
+    r"(?iu)\b(?:developer|programmer|programmist|programist|frontend|front[ -]end|"
+    r"backend|back[ -]end|full[ -]?stack|software engineer|"
+    r"разработчик\w*|программист\w*|разработк\w*\s+(?:мобильн\w*\s+)?"
+    r"(?:приложен\w*|сайт\w*|программ\w*)|web development|"
+    r"mobile development|app development)\b"
+)
+REMOTE_RE = re.compile(r"(?iu)\b(?:remote|fully remote|uzakdan|удал[её]нн\w*|віддален\w*)\b")
+NON_SOFTWARE_TITLE_RE = re.compile(
+    r"(?iu)\b(?:business development|sales development|property development|"
+    r"marketing development|recruitment development)\b"
+)
 
 
 @dataclass(frozen=True)
@@ -46,10 +58,15 @@ class Job:
     location: str = ""
     company: str = ""
     source_label: str = ""
+    remote: bool = False
 
 
 def matches_developer_job(job: Job) -> bool:
-    return bool(DEVELOPER_RE.search(f"{job.title} {job.description}"))
+    if NON_SOFTWARE_TITLE_RE.search(job.title):
+        return False
+    # A technology mentioned only in the description may describe a tool used
+    # by a different role (for example, a cashier using a mobile app).
+    return bool(DEVELOPER_RE.search(job.title) or ROLE_RE.search(job.description))
 
 
 def clean(value: object) -> str:
@@ -92,6 +109,7 @@ def parse_ayterek_products(products: Iterable[dict]) -> list[Job]:
                 price=price,
                 location=location,
                 company=clean(product.get("username")),
+                remote=bool(REMOTE_RE.search(f"{title} {product.get('desc') or ''}")),
             )
         )
     return jobs
@@ -131,7 +149,8 @@ def parse_business_html(html: str) -> list[Job]:
             elif "fa-building" in classes:
                 company = clean(sub.get_text(" ", strip=True))
         jobs.append(Job("business", match.group(1), title, description, url, posted_at,
-                        location=location, company=company))
+                        location=location, company=company,
+                        remote=bool(REMOTE_RE.search(f"{title} {description}"))))
     return jobs
 
 

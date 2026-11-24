@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from .matching import matches_filters, same_listing
 from .sources import Job, Sources, matches_developer_job
 from .worldwide import WorldwideSource
 
@@ -30,6 +31,18 @@ REGION_FILTERS = {
     "worldwide": "source = 'worldwide'",
     "both": "source IN ('ayterek', 'business', 'worldwide')",
 }
+BOT_COMMANDS = [
+    {"command": "start", "description": "İlan bildirimlerini başlat"},
+    {"command": "region", "description": "Türkmenistan, Worldwide veya ikisi"},
+    {"command": "filter", "description": "Teknoloji, şehir, uzaktan ve maaş filtresi"},
+    {"command": "digest", "description": "Günlük özet saatini ayarla"},
+    {"command": "latest", "description": "Son ilanları göster"},
+    {"command": "saved", "description": "Kaydedilen ilanları göster"},
+    {"command": "hidden", "description": "Gizlenen ilanları göster"},
+    {"command": "pause", "description": "Bildirimleri durdur"},
+    {"command": "resume", "description": "Bildirimleri sürdür"},
+    {"command": "status", "description": "Tercihleri ve kaynak durumunu göster"},
+]
 
 
 def load_local_env() -> None:
@@ -62,12 +75,19 @@ class Store:
                 company TEXT NOT NULL,
                 found_at TEXT NOT NULL,
                 source_label TEXT NOT NULL DEFAULT '',
+                remote INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (source, source_id)
             );
             CREATE TABLE IF NOT EXISTS chats (
                 chat_id INTEGER PRIMARY KEY,
                 active INTEGER NOT NULL DEFAULT 1,
                 region TEXT NOT NULL DEFAULT 'turkmenistan'
+                ,keywords TEXT NOT NULL DEFAULT ''
+                ,city TEXT NOT NULL DEFAULT ''
+                ,remote_only INTEGER NOT NULL DEFAULT 0
+                ,min_salary_tmt INTEGER NOT NULL DEFAULT 0
+                ,digest_hour INTEGER
+                ,last_digest_date TEXT NOT NULL DEFAULT ''
             );
             CREATE TABLE IF NOT EXISTS sent (
                 chat_id INTEGER NOT NULL,
@@ -79,36 +99,86 @@ class Store:
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS saved (
+                chat_id INTEGER NOT NULL, source TEXT NOT NULL, source_id TEXT NOT NULL,
+                PRIMARY KEY (chat_id, source, source_id)
+            );
+            CREATE TABLE IF NOT EXISTS hidden (
+                chat_id INTEGER NOT NULL, source TEXT NOT NULL, source_id TEXT NOT NULL,
+                PRIMARY KEY (chat_id, source, source_id)
+            );
         """)
         # Existing subscribers keep their local-only choice after this upgrade.
         if "source_label" not in {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}:
             self.db.execute("ALTER TABLE jobs ADD COLUMN source_label TEXT NOT NULL DEFAULT ''")
         if "region" not in {row[1] for row in self.db.execute("PRAGMA table_info(chats)")}:
             self.db.execute("ALTER TABLE chats ADD COLUMN region TEXT NOT NULL DEFAULT 'turkmenistan'")
+        job_columns = {row[1] for row in self.db.execute("PRAGMA table_info(jobs)")}
+        if "remote" not in job_columns:
+            self.db.execute("ALTER TABLE jobs ADD COLUMN remote INTEGER NOT NULL DEFAULT 0")
+        chat_columns = {row[1] for row in self.db.execute("PRAGMA table_info(chats)")}
+        for name, ddl in (
+            ("keywords", "TEXT NOT NULL DEFAULT ''"),
+            ("city", "TEXT NOT NULL DEFAULT ''"),
+            ("remote_only", "INTEGER NOT NULL DEFAULT 0"),
+            ("min_salary_tmt", "INTEGER NOT NULL DEFAULT 0"),
+            ("digest_hour", "INTEGER"),
+            ("last_digest_date", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if name not in chat_columns:
+                self.db.execute(f"ALTER TABLE chats ADD COLUMN {name} {ddl}")
         self.db.commit()
 
     def save_jobs(self, jobs: list[Job]) -> int:
         now = datetime.now(timezone.utc).isoformat()
         count = 0
+        known = [self._job(row) for row in self.db.execute("SELECT * FROM jobs")]
         with self.db:
             for job in jobs:
+                duplicate = next((old for old in known if same_listing(job, old)), None)
+                if duplicate:
+                    if job.remote:
+                        self.db.execute("UPDATE jobs SET remote = 1 WHERE source = ? AND source_id = ?",
+                                        (duplicate.source, duplicate.source_id))
+                    continue
                 cursor = self.db.execute("""
                     INSERT OR IGNORE INTO jobs
                     (source, source_id, title, description, url, posted_at,
-                     price, location, company, found_at, source_label)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     price, location, company, found_at, source_label, remote)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (job.source, job.source_id, job.title, job.description,
                       job.url, job.posted_at, job.price, job.location,
-                      job.company, now, job.source_label))
+                      job.company, now, job.source_label, int(job.remote)))
                 count += cursor.rowcount
+                if cursor.rowcount:
+                    known.append(job)
         return count
 
-    def latest(self, limit: int = 5, region: str = "turkmenistan") -> list[Job]:
+    def _visible(self, chat_id: int, rows: list[sqlite3.Row], limit: int) -> list[Job]:
+        filters = self.filters(chat_id)
+        chosen: list[Job] = []
+        for row in rows:
+            job = self._job(row)
+            if self.is_hidden(chat_id, job):
+                continue
+            if not matches_filters(job, *filters):
+                continue
+            if any(same_listing(job, old) for old in chosen):
+                continue
+            chosen.append(job)
+            if len(chosen) >= limit:
+                break
+        return chosen
+
+    def latest(self, limit: int = 5, region: str = "turkmenistan",
+               chat_id: int | None = None) -> list[Job]:
         rows = self.db.execute(
             f"SELECT * FROM jobs WHERE {REGION_FILTERS[region]} "
-            "ORDER BY posted_at DESC, found_at DESC LIMIT ?", (limit,)
+            "ORDER BY posted_at DESC, found_at DESC"
         ).fetchall()
-        return [self._job(row) for row in rows]
+        if chat_id is None:
+            return [self._job(row) for row in rows[:limit]]
+        return self._visible(chat_id, rows, limit)
 
     def pending(self, chat_id: int, limit: int = 20) -> list[Job]:
         rows = self.db.execute(f"""
@@ -116,14 +186,20 @@ class Store:
             LEFT JOIN sent s ON s.chat_id = ? AND s.source = j.source
                 AND s.source_id = j.source_id
             WHERE s.source_id IS NULL AND {REGION_FILTERS[self.region(chat_id)].replace('source', 'j.source')}
-            ORDER BY j.posted_at ASC, j.found_at ASC LIMIT ?
-        """, (chat_id, limit)).fetchall()
-        return [self._job(row) for row in rows]
+            ORDER BY j.posted_at ASC, j.found_at ASC
+        """, (chat_id,)).fetchall()
+        return self._visible(chat_id, rows, limit)
 
     def mark_sent(self, chat_id: int, job: Job) -> None:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO sent VALUES (?, ?, ?)",
                             (chat_id, job.source, job.source_id))
+            # Older databases may already contain copies from another site.
+            for row in self.db.execute("SELECT * FROM jobs WHERE source != ?", (job.source,)):
+                other = self._job(row)
+                if same_listing(job, other):
+                    self.db.execute("INSERT OR IGNORE INTO sent VALUES (?, ?, ?)",
+                                    (chat_id, other.source, other.source_id))
 
     def mark_all_seen(self, chat_id: int, region: str = "turkmenistan") -> None:
         with self.db:
@@ -152,6 +228,86 @@ class Store:
             raise ValueError("Unknown region")
         with self.db:
             self.db.execute("UPDATE chats SET region = ? WHERE chat_id = ?", (region, chat_id))
+
+    def filters(self, chat_id: int) -> tuple[str, str, bool, int]:
+        row = self.db.execute(
+            "SELECT keywords, city, remote_only, min_salary_tmt FROM chats WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+        return (row[0], row[1], bool(row[2]), row[3]) if row else ("", "", False, 0)
+
+    def set_filter(self, chat_id: int, name: str, value: str | int) -> None:
+        if name not in {"keywords", "city", "remote_only", "min_salary_tmt"}:
+            raise ValueError("Unknown filter")
+        with self.db:
+            self.db.execute(f"UPDATE chats SET {name} = ? WHERE chat_id = ?", (value, chat_id))
+
+    def clear_filters(self, chat_id: int) -> None:
+        with self.db:
+            self.db.execute("""UPDATE chats SET keywords = '', city = '',
+                remote_only = 0, min_salary_tmt = 0 WHERE chat_id = ?""", (chat_id,))
+
+    def digest_hour(self, chat_id: int) -> int | None:
+        row = self.db.execute("SELECT digest_hour FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return row[0] if row else None
+
+    def set_digest_hour(self, chat_id: int, hour: int | None) -> None:
+        with self.db:
+            self.db.execute("UPDATE chats SET digest_hour = ?, last_digest_date = '' "
+                            "WHERE chat_id = ?", (hour, chat_id))
+
+    def last_digest_date(self, chat_id: int) -> str:
+        row = self.db.execute("SELECT last_digest_date FROM chats WHERE chat_id = ?", (chat_id,)).fetchone()
+        return row[0] if row else ""
+
+    def mark_digest(self, chat_id: int, day: str) -> None:
+        with self.db:
+            self.db.execute("UPDATE chats SET last_digest_date = ? WHERE chat_id = ?", (day, chat_id))
+
+    def get_job(self, source: str, source_id: str) -> Job | None:
+        row = self.db.execute("SELECT * FROM jobs WHERE source = ? AND source_id = ?",
+                              (source, source_id)).fetchone()
+        return self._job(row) if row else None
+
+    def set_saved(self, chat_id: int, job: Job, saved: bool) -> None:
+        with self.db:
+            if saved:
+                self.db.execute("INSERT OR IGNORE INTO saved VALUES (?, ?, ?)",
+                                (chat_id, job.source, job.source_id))
+            else:
+                self.db.execute("DELETE FROM saved WHERE chat_id = ? AND source = ? AND source_id = ?",
+                                (chat_id, job.source, job.source_id))
+
+    def is_saved(self, chat_id: int, job: Job) -> bool:
+        return self.db.execute("SELECT 1 FROM saved WHERE chat_id = ? AND source = ? "
+                               "AND source_id = ?", (chat_id, job.source, job.source_id)).fetchone() is not None
+
+    def set_hidden(self, chat_id: int, job: Job, hidden: bool) -> None:
+        copies = [job] + [self._job(row) for row in self.db.execute("SELECT * FROM jobs WHERE source != ?",
+                                                              (job.source,))
+                          if same_listing(job, self._job(row))]
+        with self.db:
+            for copy in copies:
+                if hidden:
+                    self.db.execute("INSERT OR IGNORE INTO hidden VALUES (?, ?, ?)",
+                                    (chat_id, copy.source, copy.source_id))
+                    self.mark_sent(chat_id, copy)
+                else:
+                    self.db.execute("DELETE FROM hidden WHERE chat_id = ? AND source = ? AND source_id = ?",
+                                    (chat_id, copy.source, copy.source_id))
+
+    def is_hidden(self, chat_id: int, job: Job) -> bool:
+        return self.db.execute("SELECT 1 FROM hidden WHERE chat_id = ? AND source = ? "
+                               "AND source_id = ?", (chat_id, job.source, job.source_id)).fetchone() is not None
+
+    def bookmarked_jobs(self, chat_id: int, table: str, limit: int = 10) -> list[Job]:
+        if table not in {"saved", "hidden"}:
+            raise ValueError("Unknown bookmark table")
+        rows = self.db.execute(f"""SELECT j.* FROM {table} b JOIN jobs j
+            ON j.source = b.source AND j.source_id = b.source_id
+            WHERE b.chat_id = ? ORDER BY j.posted_at DESC LIMIT ?""",
+            (chat_id, limit)).fetchall()
+        return [self._job(row) for row in rows]
 
     def active_chats(self) -> list[int]:
         return [row[0] for row in self.db.execute("SELECT chat_id FROM chats WHERE active = 1")]
@@ -200,16 +356,26 @@ class Telegram:
                 buttons: list[list[dict]] | None = None) -> None:
         payload: dict[str, Any] = {"chat_id": chat_id, "text": text,
                                    "parse_mode": "HTML", "disable_web_page_preview": True}
+        rows: list[list[dict]] = []
         if url:
-            payload["reply_markup"] = {"inline_keyboard": [[
-                {"text": "İlanı aç ↗", "url": url}
-            ]]}
-        elif buttons:
-            payload["reply_markup"] = {"inline_keyboard": buttons}
+            rows.append([{"text": "İlanı aç ↗", "url": url}])
+        rows.extend(buttons or [])
+        if rows:
+            payload["reply_markup"] = {"inline_keyboard": rows}
         self.call("sendMessage", payload)
 
     def answer_callback(self, callback_id: str) -> None:
         self.call("answerCallbackQuery", {"callback_query_id": callback_id})
+
+    def edit_job_buttons(self, chat_id: int, message_id: int, job: Job,
+                         saved: bool, hidden: bool) -> None:
+        self.call("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id,
+            "reply_markup": {"inline_keyboard": [
+                [{"text": "İlanı aç ↗", "url": job.url}],
+                job_action_buttons(job, saved, hidden),
+            ]},
+        })
 
 
 def format_job(job: Job) -> str:
@@ -232,14 +398,30 @@ def region_buttons() -> list[list[dict]]:
             for region, label in REGION_NAMES.items()]
 
 
+def job_action_buttons(job: Job, saved: bool, hidden: bool) -> list[dict]:
+    key = f"{job.source}:{job.source_id}"
+    return [
+        {"text": "★ Kaydedildi" if saved else "☆ Kaydet",
+         "callback_data": f"{'unsave' if saved else 'save'}:{key}"},
+        {"text": "↩ Geri al" if hidden else "✕ Gizle",
+         "callback_data": f"{'restore' if hidden else 'hide'}:{key}"},
+    ]
+
+
+def send_job(store: Store, telegram: Telegram, chat_id: int, job: Job) -> None:
+    telegram.message(chat_id, format_job(job), job.url,
+                     buttons=[job_action_buttons(job, store.is_saved(chat_id, job),
+                                                 store.is_hidden(chat_id, job))])
+
+
 def send_latest(store: Store, telegram: Telegram, chat_id: int, region: str,
                 mark_existing: bool = False) -> None:
-    jobs = store.latest(5, region)
+    jobs = store.latest(5, region, chat_id)
     if not jobs:
         telegram.message(chat_id, "Bu seçim için henüz ilan bulunamadı. Tarama devam ediyor.")
     else:
         for job in reversed(jobs):
-            telegram.message(chat_id, format_job(job), job.url)
+            send_job(store, telegram, chat_id, job)
             store.mark_sent(chat_id, job)
     if mark_existing:
         store.mark_all_seen(chat_id, region)
@@ -250,6 +432,63 @@ def select_region(store: Store, telegram: Telegram, chat_id: int, region: str) -
     store.set_region(chat_id, region)
     telegram.message(chat_id, f"Seçim: {REGION_NAMES[region]}. Yeni ilanlar bu seçimden gelecek.")
     send_latest(store, telegram, chat_id, region, mark_existing=True)
+
+
+def filter_summary(store: Store, chat_id: int) -> str:
+    keywords, city, remote_only, salary = store.filters(chat_id)
+    return (f"Teknoloji: {html.escape(keywords or 'hepsi')}\n"
+            f"Şehir: {html.escape(city or 'hepsi')}\n"
+            f"Uzaktan: {'yalnızca uzaktan' if remote_only else 'hepsi'}\n"
+            f"En az maaş: {str(salary) + ' TMT' if salary else 'kapalı'}")
+
+
+def update_filter(store: Store, chat_id: int, argument: str) -> str:
+    parts = argument.strip().split(maxsplit=1)
+    if not parts:
+        return ("/filter tech React,Flutter · /filter city Aşgabat · "
+                "/filter remote on|off · /filter salary 5000 · /filter clear\n\n"
+                + filter_summary(store, chat_id))
+    name = parts[0].casefold()
+    value = parts[1].strip() if len(parts) > 1 else ""
+    store.subscribe(chat_id)
+    if name == "clear":
+        store.clear_filters(chat_id)
+    elif name in {"tech", "technology"}:
+        terms = [term.strip() for term in value.split(",") if term.strip()]
+        if value.casefold() in {"off", "clear"}:
+            terms = []
+        if len(terms) > 6 or any(len(term) > 30 for term in terms):
+            return "En fazla 6 teknoloji yaz; her biri en fazla 30 karakter olsun."
+        if not value:
+            return "Örnek: /filter tech React,Flutter (kapatmak için: /filter tech off)"
+        store.set_filter(chat_id, "keywords", ",".join(terms))
+    elif name == "city":
+        if not value or len(value) > 50:
+            return "Örnek: /filter city Aşgabat (kapatmak için: /filter city off)"
+        store.set_filter(chat_id, "city", "" if value.casefold() in {"off", "clear"} else value)
+    elif name == "remote":
+        if value.casefold() not in {"on", "off"}:
+            return "Örnek: /filter remote on (kapatmak için: /filter remote off)"
+        store.set_filter(chat_id, "remote_only", int(value.casefold() == "on"))
+    elif name == "salary":
+        if value.casefold() in {"off", "clear"}:
+            salary = 0
+        elif value.isdecimal() and 0 < int(value) <= 1000000:
+            salary = int(value)
+        else:
+            return "Örnek: /filter salary 5000 (yalnızca TMT; kapatmak için: /filter salary off)"
+        store.set_filter(chat_id, "min_salary_tmt", salary)
+    else:
+        return "Bilinmeyen filtre. /filter yazarak seçenekleri gör."
+    store.mark_all_seen(chat_id, store.region(chat_id))
+    return "Filtre kaydedildi. Yeni ilanlar buna göre gelecek.\n\n" + filter_summary(store, chat_id)
+
+
+def digest_summary(store: Store, chat_id: int) -> str:
+    hour = store.digest_hour(chat_id)
+    return (f"Günlük özet: {hour:02d}:00 (Aşgabat saati). /digest off ile kapat."
+            if hour is not None else
+            "Anlık bildirimler açık. Günlük özet için: /digest 09:00 (Aşgabat saati)")
 
 
 def scan(sources: Sources, store: Store, initial: bool) -> None:
@@ -267,9 +506,38 @@ def scan(sources: Sources, store: Store, initial: bool) -> None:
 
 def deliver_pending(store: Store, telegram: Telegram) -> None:
     for chat_id in store.active_chats():
+        hour = store.digest_hour(chat_id)
+        if hour is not None:
+            now = datetime.now(ZoneInfo("Asia/Ashgabat"))
+            day = now.date().isoformat()
+            if now.hour < hour or store.last_digest_date(chat_id) == day:
+                continue
+            jobs = store.pending(chat_id, 100)
+            if not jobs:
+                store.mark_digest(chat_id, day)
+                continue
+            lines = [f"🗞 <b>Günlük iş özeti · {now:%d.%m.%Y}</b>"]
+            included: list[Job] = []
+            for job in reversed(jobs):
+                title = html.escape(job.title[:85])
+                line = f"• <a href=\"{html.escape(job.url, quote=True)}\">{title}</a>"
+                if len("\n".join(lines)) + len(line) > 3700 or len(included) >= 20:
+                    break
+                lines.append(line)
+                included.append(job)
+            if len(jobs) > len(included):
+                lines.append(f"\n+{len(jobs) - len(included)} ilan sıradaki özette gösterilecek.")
+            try:
+                telegram.message(chat_id, "\n".join(lines))
+                for job in included:
+                    store.mark_sent(chat_id, job)
+                store.mark_digest(chat_id, day)
+            except (requests.RequestException, RuntimeError, ValueError) as exc:
+                LOG.warning("Could not send digest to %s: %s", chat_id, exc)
+            continue
         for job in store.pending(chat_id):
             try:
-                telegram.message(chat_id, format_job(job), job.url)
+                send_job(store, telegram, chat_id, job)
                 store.mark_sent(chat_id, job)
             except (requests.RequestException, RuntimeError, ValueError) as exc:
                 LOG.warning("Could not send %s/%s to %s: %s", job.source,
@@ -288,6 +556,22 @@ def handle_update(update: dict, store: Store, telegram: Telegram) -> None:
             if region in REGION_NAMES:
                 telegram.answer_callback(str(callback["id"]))
                 select_region(store, telegram, chat_id, region)
+        elif isinstance(chat_id, int) and chat.get("type") == "private":
+            parts = data.split(":", 2)
+            if len(parts) == 3 and parts[0] in {"save", "unsave", "hide", "restore"}:
+                action, source, source_id = parts
+                job = store.get_job(source, source_id)
+                if job:
+                    if action in {"save", "unsave"}:
+                        store.set_saved(chat_id, job, action == "save")
+                    else:
+                        store.set_hidden(chat_id, job, action == "hide")
+                    telegram.answer_callback(str(callback["id"]))
+                    message_id = (callback.get("message") or {}).get("message_id")
+                    if isinstance(message_id, int):
+                        telegram.edit_job_buttons(chat_id, message_id, job,
+                                                  store.is_saved(chat_id, job),
+                                                  store.is_hidden(chat_id, job))
         return
     message = update.get("message") or {}
     chat = message.get("chat") or {}
@@ -301,7 +585,8 @@ def handle_update(update: dict, store: Store, telegram: Telegram) -> None:
     if command in {"/start", "/resume"}:
         is_new = store.subscribe(chat_id)
         telegram.message(chat_id, "Yazılım iş ilanları için bildirimler açık.\n"
-                         "/region: bölge seç · /latest: son ilanlar · /pause: durdur · /resume: devam",
+                         "/region: bölge · /filter: tercih · /digest: günlük özet\n"
+                         "/latest: son ilanlar · /saved: kaydedilenler · /pause: durdur",
                          buttons=region_buttons())
         if is_new:
             send_latest(store, telegram, chat_id, store.region(chat_id), mark_existing=True)
@@ -320,6 +605,28 @@ def handle_update(update: dict, store: Store, telegram: Telegram) -> None:
         telegram.message(chat_id, "Bildirimler durduruldu. /resume ile yeniden açabilirsin.")
     elif command == "/latest":
         send_latest(store, telegram, chat_id, store.region(chat_id))
+    elif command == "/filter":
+        telegram.message(chat_id, update_filter(store, chat_id, words[1] if len(words) > 1 else ""))
+    elif command == "/digest":
+        argument = words[1].strip().casefold() if len(words) > 1 else ""
+        if argument:
+            if argument == "off":
+                store.subscribe(chat_id)
+                store.set_digest_hour(chat_id, None)
+            elif len(argument) == 5 and argument[2:] == ":00" and argument[:2].isdecimal() and int(argument[:2]) <= 23:
+                store.subscribe(chat_id)
+                store.set_digest_hour(chat_id, int(argument[:2]))
+            else:
+                telegram.message(chat_id, "Örnek: /digest 09:00 veya /digest off")
+                return
+        telegram.message(chat_id, digest_summary(store, chat_id))
+    elif command in {"/saved", "/hidden"}:
+        jobs = store.bookmarked_jobs(chat_id, "saved" if command == "/saved" else "hidden")
+        if not jobs:
+            telegram.message(chat_id, "Bu listede henüz ilan yok.")
+        else:
+            for job in jobs:
+                send_job(store, telegram, chat_id, job)
     elif command == "/status":
         def local_time(value: str) -> str:
             if not value:
@@ -332,6 +639,7 @@ def handle_update(update: dict, store: Store, telegram: Telegram) -> None:
         biz = local_time(store.setting("last_scan_business"))
         world = local_time(store.setting("last_scan_worldwide"))
         telegram.message(chat_id, f"Seçim: {REGION_NAMES[store.region(chat_id)]}\n"
+                         f"{digest_summary(store, chat_id)}\n{filter_summary(store, chat_id)}\n"
                          f"Son başarılı tarama (Aşgabat saati):\nAýterek: {ayt}"
                          f"\nBusiness Turkmenistan: {biz}\nWorldwide: {world}")
 
@@ -364,6 +672,10 @@ def main() -> None:
     if not token or "replace-with-token" in token:
         parser.error("set TELEGRAM_BOT_TOKEN in job_alert_bot/.env")
     telegram = Telegram(token, session)
+    try:
+        telegram.call("setMyCommands", {"commands": BOT_COMMANDS})
+    except RuntimeError as exc:
+        LOG.warning("Could not update Telegram command menu: %s", exc)
     interval = max(5, int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))) * 60
     next_scan = 0.0
     initial = True
@@ -419,6 +731,7 @@ def main() -> None:
         except (requests.RequestException, RuntimeError, ValueError) as exc:
             LOG.warning("Telegram polling failed: %s", exc)
             time.sleep(5)
+        deliver_pending(store, telegram)
 
 
 if __name__ == "__main__":

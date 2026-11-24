@@ -50,9 +50,12 @@ Windows'ta son iki komutta `job_alert_bot\.venv\Scripts\python.exe` kullanın. m
 
 - `/start` — abonelik açar ve bölge düğmelerini gösterir.
 - `/region` — Türkmenistan, Worldwide veya ikisini seçtirir. `/region worldwide` gibi yazılabilir.
+- `/filter` — kişisel tercihleri gösterir. Örnekler: `/filter tech React,Flutter`, `/filter city Aşgabat`, `/filter remote on`, `/filter salary 5000`. Filtreyi kapatmak için ilgili değere `off` yazın; hepsini silmek için `/filter clear` kullanın. Teknolojilerden biri eşleşirse ilan gösterilir. Maaş filtresi yalnızca TMT tutarı belirtilmiş ilanları kapsar.
+- `/digest 09:00` — günlük tek özet mesajı açar (Aşgabat saati). Varsayılan anlık bildirimdir; `/digest off` ile geri dönülür. Özet en fazla 20 ilan içerir, kalanlar sonraki özete kalır.
 - `/latest` — seçilen bölgedeki son 5 ilanı gösterir.
+- İlan altındaki `☆ Kaydet` ve `✕ Gizle` düğmeleri kişiye özeldir. `/saved` kaydedilenleri, `/hidden` gizlenenleri gösterir. `↩ Geri al` ile ilan tekrar görünür.
 - `/pause`, `/resume` — bildirimleri durdurur veya yeniden açar.
-- `/status` — seçimi ve kaynakların son başarılı tarama zamanını gösterir.
+- `/status` — seçimi, filtreleri, bildirim sıklığını ve kaynakların son başarılı tarama zamanını gösterir.
 
 Bot bağlantısı: [t.me/searching_job_job_bot](https://t.me/searching_job_job_bot). Kendi bot token'ınızı kullanırsanız bağlantı kendi botunuzun kullanıcı adına göre değişir.
 
@@ -61,5 +64,7 @@ Bot bağlantısı: [t.me/searching_job_job_bot](https://t.me/searching_job_job_b
 `SOURCE_FETCH_MODE=direct` sitelere doğrudan bağlanır. Çalıştığı ağda Türkmenistan sitelerine bağlantı kapanıyorsa `translate` seçeneği halka açık ilanları Google Translate geçidi üzerinden okur; token bu geçide gönderilmez. `translate` geçidinin erişimi değişebilir.
 
 Türkmenistan kaynakları varsayılan olarak 30 dakikada bir taranır. Worldwide araması 6 saatte bir yenilenir ve kurulu Görsel Atölyesi varsa onun kategorilerini kullanır. İş ilanı kaynakları kısmi sonuç veya hız sınırı verebilir; sorunlar terminal günlüğünde görünür. İlanlar ve gönderim kayıtları SQLite'ta tutulur. Bilgisayar kapalı veya uykudaysa bot yanıt vermez; 7/24 kullanım için sürekli açık bir sunucu gerekir.
+
+İlanlar yazılım rolü ve seçilen filtrelerle eşleştirilir. Aynı şirketin benzer başlık ve konumdaki yakın tarihli ilanları tek kez gösterilir. Otomatik eşleştirme bazen bir ilanı kaçırabilir; `/filter clear` ile filtreleri sıfırlayabilirsiniz.
 
 Bot başvuru göndermez; yalnızca herkese açık ilanları bildirir.

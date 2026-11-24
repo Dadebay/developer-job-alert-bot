@@ -1,0 +1,14 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+**/.venv/
+**/__pycache__/
+*.pyc
+*.log
+*.sqlite3*
+job_alert_bot/worldwide_cache.json
+job_alert_bot/worldwide_cache.tmp
+job_alert_bot/job_search_cache.json
+job_alert_bot/job_search_preferences.json
+job_alert_bot/job_application_answers.json

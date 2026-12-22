@@ -5,10 +5,16 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import re
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlparse
+from xml.etree import ElementTree
+
+import requests
+from bs4 import BeautifulSoup
 
 from .sources import Job, clean, matches_developer_job
 
@@ -66,6 +72,72 @@ def parse_worldwide_jobs(data: dict, days: int = 7) -> list[Job]:
     return jobs
 
 
+HH_RSS = "https://hh.ru/search/vacancy/rss"
+# rabota.by is HeadHunter's Belarus site: area 16 reads the same listings.
+# Remote comes first because the feed itself does not say which jobs are remote.
+HH_SEARCHES = (
+    ("hh.ru", {"schedule": "remote"}),
+    ("hh.ru", {}),
+    ("rabota.by / hh.ru", {"area": 16}),
+)
+
+
+def parse_hh_rss(xml: str, label: str, remote: bool = False) -> list[Job]:
+    jobs: list[Job] = []
+    for item in ElementTree.fromstring(xml).iter("item"):
+        match = re.fullmatch(r"https://(?:[\w-]+\.)?(?:hh\.ru|rabota\.by)/vacancy/(\d+)",
+                             clean(item.findtext("link")))
+        title = clean(item.findtext("title"))
+        try:
+            posted = datetime.fromisoformat(clean(item.findtext("pubDate")))
+        except ValueError:
+            continue
+        if not match or not title or posted.tzinfo is None:
+            continue
+        soup = BeautifulSoup(item.findtext("description") or "", "html.parser")
+        fields = dict(clean(p.get_text()).partition(": ")[::2] for p in soup.select("p"))
+        price = fields.get("Предполагаемый уровень месячного дохода", "")
+        jobs.append(Job(
+            source="worldwide",
+            source_id=f"hh-{match.group(1)}",
+            title=title,
+            description="",
+            url=f"https://hh.ru/vacancy/{match.group(1)}",
+            posted_at=posted.astimezone(timezone.utc).isoformat(),
+            price="" if price == "не указан" else price,
+            location=fields.get("Регион", ""),
+            company=fields.get("Вакансия компании", ""),
+            source_label=label,
+            remote=remote,
+        ))
+    return jobs
+
+
+def fetch_hh(categories: tuple[str, ...], relevant, days: int = 7) -> tuple[list[Job], list[str]]:
+    # shortcut: the feed returns only the 20 newest ads per query; use the
+    # authorized api.hh.ru if that starts missing jobs between refreshes.
+    jobs: dict[str, Job] = {}
+    for label, extra in HH_SEARCHES:
+        for category in categories:
+            try:
+                response = requests.get(HH_RSS, params={
+                    "text": category, "search_field": "name", "search_period": days,
+                    "order_by": "publication_time", **extra,
+                }, headers={"User-Agent": "DeveloperJobAlerts/1.0 (+personal Telegram alerts)"},
+                    timeout=25)
+                response.raise_for_status()
+                found = parse_hh_rss(response.text, label, remote="schedule" in extra)
+            except (requests.RequestException, ElementTree.ParseError) as exc:
+                # Do not keep knocking when the site refuses requests.
+                return list(jobs.values()), [f"hh.ru: {exc}"]
+            for job in found:
+                # Empty searches return unrelated suggestions, so check titles.
+                if relevant(job.title, categories) and matches_developer_job(job):
+                    jobs.setdefault(job.url, job)
+            time.sleep(1)
+    return list(jobs.values()), []
+
+
 class WorldwideSource:
     def __init__(self, app_path: Path | None, cache_path: Path) -> None:
         self.app_path = app_path.expanduser().resolve() if app_path else None
@@ -75,35 +147,34 @@ class WorldwideSource:
         return bool(self.app_path and (self.app_path / "job_search.py").is_file())
 
     def cached_jobs(self) -> list[Job]:
-        jobs_by_url: dict[str, Job] = {}
-        paths = [self.cache_path]
-        if self._external_app():
-            paths.insert(0, self.app_path / "job_search_cache.json")
-        for path in paths:
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            for job in parse_worldwide_jobs(data):
-                jobs_by_url[job.url] = job
-        return list(jobs_by_url.values())
+        # Only the bot's own cache: the desktop app's cache holds one person's
+        # searches, and anything stored here is sent to every subscriber.
+        try:
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        return parse_worldwide_jobs(data)
 
     def refresh(self) -> tuple[list[Job], list[str]]:
         if self._external_app():
-            # Use the existing app's search logic and category preferences.
+            # Use the existing app's search logic, but not its personal state.
             sys.path.insert(0, str(self.app_path))
             try:
                 search = importlib.import_module("job_search")
-                categories = search.saved_categories()
             finally:
                 sys.path.remove(str(self.app_path))
         else:
             # The bundled copy keeps this bot usable on another computer.
             from . import worldwide_search as search
-            categories = search.saved_categories()
-        # A private cache avoids racing the desktop app's cache writes.
+        # Private cache and categories: whatever someone last searched for in
+        # the desktop app must not become everyone's alerts, and the bot must
+        # not overwrite that person's saved categories.
         search.CACHE = self.cache_path
+        search.PREFERENCES = self.cache_path.with_name("job_search_preferences.json")
+        categories = search.saved_categories()
         result = search.search(days=7, force=True, categories=categories)
         if result.get("refresh_status") == "cached_fallback":
             raise RuntimeError("Worldwide search failed; retained previous results")
-        return parse_worldwide_jobs(result), list(result.get("errors") or [])
+        hh_jobs, hh_errors = fetch_hh(categories, search._relevant_title)
+        return (parse_worldwide_jobs(result) + hh_jobs,
+                list(result.get("errors") or []) + hh_errors)

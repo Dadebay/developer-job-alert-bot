@@ -10,6 +10,44 @@ from difflib import SequenceMatcher
 from .sources import Job
 
 
+# Sources write countries differently, and hh.ru gives only a Russian city name,
+# so each pattern is searched in "source label | location".
+# shortcut: only the largest cities are listed; add a city when its jobs go missing.
+COUNTRIES = {
+    "tm": ("🇹🇲 Türkmenistan", r"Turkmenistan|Туркмен|Ашхабад"),
+    "ru": ("🇷🇺 Rusya", r"Russia|Россия|Habr Career"),
+    "by": ("🇧🇾 Belarus", r"rabota\.by|Belarus|Беларусь|Минск|Гомель|Брест|Гродно|Витебск|Могил[её]в"),
+    "kz": ("🇰🇿 Kazakistan", r"Kazakhstan|Казахстан|Алматы|Астана|Шымкент|Караганда"),
+    "uz": ("🇺🇿 Özbekistan", r"Uzbekistan|Узбекистан|Ташкент|Самарканд|Фергана|Бухара|Наманган|Андижан"),
+    "tr": ("🇹🇷 Türkiye", r"Turkey|Türkiye|Турция|Стамбул"),
+    "de": ("🇩🇪 Almanya", r"Germany|Deutschland|Германия|Берлин"),
+    "gb": ("🇬🇧 İngiltere", r"United Kingdom|\bUK\b|England|Великобритания"),
+    "pl": ("🇵🇱 Polonya", r"Poland|Польша|Варшава"),
+    "ua": ("🇺🇦 Ukrayna", r"Ukraine|Украина|DOU Jobs"),
+    "us": ("🇺🇸 ABD", r"United States|\bUSA\b|США|^LinkedIn \| .*(?:, [A-Z]{2}$|New York|Seattle|Dallas)"),
+    "br": ("🇧🇷 Brezilya", r"Brazil|Бразилия"),
+    "other": ("🌍 Diğer ülkeler", r"(?!)"),
+    "all": ("🌐 Hepsi", r""),
+}
+# hh.ru cities abroad that have no button of their own.
+HH_ABROAD_RE = re.compile(r"Тбилиси|Батуми|Грузия|Ереван|Ленинаван|Армения|Бишкек|Кыргызстан|"
+                          r"Баку|Азербайджан|Душанбе|Кипр|Лимас+ол|Сербия|Белград|Дубай|ОАЭ")
+
+
+def in_country(job: Job, code: str) -> bool:
+    text = f"{job.source_label} | {job.location}"
+    if code == "all" or re.search(COUNTRIES[code][1], text):
+        return True
+    if code == "tm":
+        return job.source in {"ayterek", "business"}
+    if code == "other":
+        return not any(in_country(job, key) for key in COUNTRIES if key not in {"other", "all"})
+    if code == "ru" and job.source_label == "hh.ru":
+        return not HH_ABROAD_RE.search(text) and not any(
+            re.search(pattern, text) for key, (_, pattern) in COUNTRIES.items() if key != "all")
+    return False
+
+
 def normalized(value: str) -> str:
     value = unicodedata.normalize("NFKC", value).casefold()
     return " ".join(re.findall(r"\w+", value, flags=re.UNICODE))

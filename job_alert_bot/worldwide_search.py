@@ -6,6 +6,7 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import quote, urljoin, urlparse
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 import json
@@ -20,7 +21,8 @@ CACHE = ROOT / "job_search_cache.json"
 ANSWERS = ROOT / "job_application_answers.json"
 PREFERENCES = ROOT / "job_search_preferences.json"
 MAX_AGE = 7 * 24 * 60 * 60
-DEFAULT_CATEGORIES = ("Flutter", "mobile", "Android", "application")
+DEFAULT_CATEGORIES = ("Flutter", "React Native", "mobile", "Android", "iOS",
+                      "frontend", "backend", "full stack")
 LINKEDIN_FLUTTER_COUNTRIES = ("Germany", "United Kingdom", "Brazil", "Poland")
 SOURCE_VERSION = 4
 PROFILE = "Software developer searching for public job listings."
@@ -86,8 +88,8 @@ def normalize_categories(value):
         if category and category.casefold() not in seen:
             categories.append(category)
             seen.add(category.casefold())
-    if not categories or len(categories) > 6:
-        raise ValueError("Virgülle ayrılmış 1–6 kategori girin")
+    if not categories or len(categories) > 12:
+        raise ValueError("Virgülle ayrılmış 1–12 kategori girin")
     return tuple(categories)
 
 
@@ -144,9 +146,33 @@ def _score(job):
     return max(0, min(100, points))
 
 
+TITLE_ALIASES = {
+    "flutter": r"\bflutter\b",
+    "react native": r"\breact[\s-]+native\b",
+    "mobile": (r"(?=.*\b(?:developer|engineer|programmer|architect)\b)"
+               r"\b(?:mobile|android|ios|iphone|ipad|swiftui|swift|dart|"
+               r"kotlin|expo|xamarin|maui)\b|"
+               r"\b(?:app|application)\s+(?:developer|engineer|programmer)\b"),
+    "android": r"\bandroid\b",
+    "ios": r"\b(?:ios|iphone|ipad|swiftui)\b",
+    "frontend": (r"\bfront[\s-]?end\b|"
+                 r"\b(?:web|ui|react(?:\.js)?|next\.?js|vue(?:\.js)?|angular|"
+                 r"svelte|nuxt(?:\.js)?|javascript|typescript)"
+                 r"\s+(?:developer|engineer|programmer)\b"),
+    "backend": (r"\bback[\s-]?end\b|\bserver[\s-]?side\b|"
+                r"\b(?:api|node(?:\.js)?|nestjs|express(?:\.js)?|django|fastapi|"
+                r"flask|spring(?: boot)?|laravel|rails|ruby|php|java|python|"
+                r"golang|go|rust|c#|\.net|asp\.net)"
+                r"\s+(?:developer|engineer|programmer)\b"),
+    "full stack": r"\bfull[\s-]?stack\b",
+}
+
+
 def _relevant_title(title, categories):
     lower = title.casefold()
-    return any(category.casefold() in lower for category in categories)
+    return any((bool(re.search(TITLE_ALIASES[category.casefold()], lower))
+                if category.casefold() in TITLE_ALIASES else category.casefold() in lower)
+               for category in categories)
 
 
 def _recent(iso, days):
@@ -405,6 +431,7 @@ def _linkedin(days, categories=None, location=None):
                + ("&location=" + quote(location) if location else "")
                + "&f_TPR=r" + str(days * 86400) + "&start=0")
         parser = _LinkedInJobParser()
+        time.sleep(5)  # Back-to-back searches make LinkedIn answer 429.
         parser.feed(_fetch_linkedin_text(url))
         for item in parser.items:
             title = _plain("".join(item["title"]))
@@ -436,28 +463,47 @@ def search(days=7, force=False, categories=None):
         cached["refresh_status"] = "cache"
         return _with_search_metadata(cached)
     found, errors = [], []
+    retry_after = dict(cached.get("source_retry_after") or {})
+    unavailable = set()
+
+    def collect(name, loader, *args, **kwargs):
+        # A blocked source must not cause another request on every refresh.
+        if time.time() < retry_after.get(name, 0) or (name.startswith("LinkedIn ") and
+                                                       time.time() < retry_after.get("LinkedIn", 0)):
+            unavailable.add(name)
+            return
+        try:
+            found.extend(loader(*args, **kwargs))
+            retry_after.pop(name, None)
+        except HTTPError as exc:
+            errors.append(f"{name}: {exc}")
+            unavailable.add(name)
+            if exc.code in (403, 429):
+                retry_after[name] = time.time() + (24 if exc.code == 429 else 12) * 3600
+                if name.startswith("LinkedIn") and exc.code == 429:
+                    retry_after["LinkedIn"] = retry_after[name]
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+            unavailable.add(name)
     for source, url in (("Arbeitnow Germany", "https://www.arbeitnow.com/api/job-board-api"),
                         ("Arbeitnow UK", "https://www.arbeitnow.co.uk/api/job-board-api")):
-        try:
-            found.extend(_arbeits(source, url, days, categories))
-        except Exception as exc:
-            errors.append(f"{source}: {exc}")
-    try:
-        found.extend(_remotive(days, categories))
-    except Exception as exc:
-        errors.append(f"Remotive: {exc}")
+        collect(source, _arbeits, source, url, days, categories)
+    collect("Remotive", _remotive, days, categories)
     for source, loader in (("Himalayas", _himalayas), ("Remote OK", _remoteok),
                            ("Habr Career", _habr), ("DOU Jobs", _dou), ("LinkedIn", _linkedin)):
-        try:
-            found.extend(loader(days, categories))
-        except Exception as exc:
-            errors.append(f"{source}: {exc}")
+        collect(source, loader, days, categories)
     if any("flutter" in category.casefold() for category in categories):
         for country in LINKEDIN_FLUTTER_COUNTRIES:
-            try:
-                found.extend(_linkedin(days, categories, location=country))
-            except Exception as exc:
-                errors.append(f"LinkedIn {country}: {exc}")
+            collect("LinkedIn " + country, _linkedin, days, categories, location=country)
+    # One LinkedIn round a day, even if it succeeds; cached jobs stay visible.
+    if time.time() >= retry_after.get("LinkedIn", 0):
+        retry_after["LinkedIn"] = time.time() + 24 * 3600
+    # Keep still-current listings when a source is temporarily unavailable.
+    if cached.get("categories") == list(categories):
+        found.extend(job for job in cached.get("jobs", [])
+                     if isinstance(job, dict) and job.get("source") in unavailable
+                     and _recent(str(job.get("date", "")), days)
+                     and _relevant_title(str(job.get("title", "")), categories))
     unique = {job["url"]: job for job in found
               if job["url"].startswith("https://") and _relevant_title(job["title"], categories)}
     jobs = list(unique.values())
@@ -472,6 +518,7 @@ def search(days=7, force=False, categories=None):
         "days": days, "fetched_at": time.time(), "jobs": jobs, "errors": errors,
         "model": EVALUATION_MODEL, "profile": PROFILE,
         "refresh_status": "fresh", "source_version": SOURCE_VERSION, "categories": list(categories),
+        "source_retry_after": retry_after,
     })
     if jobs or not cached:
         _write(CACHE, result)

@@ -10,14 +10,14 @@ import queue
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import requests
 
-from .matching import matches_filters, same_listing
+from .matching import COUNTRIES, in_country, matches_filters, same_listing
 from .sources import Job, Sources, matches_developer_job
 from .worldwide import WorldwideSource
 
@@ -31,11 +31,13 @@ REGION_FILTERS = {
     "worldwide": "source = 'worldwide'",
     "both": "source IN ('ayterek', 'business', 'worldwide')",
 }
+PERIODS = {7: "1 hafta", 30: "1 ay", 90: "3 ay", 365: "1 yıl"}
 BOT_COMMANDS = [
     {"command": "start", "description": "İlan bildirimlerini başlat"},
     {"command": "region", "description": "Türkmenistan, Worldwide veya ikisi"},
     {"command": "filter", "description": "Teknoloji, şehir, uzaktan ve maaş filtresi"},
     {"command": "digest", "description": "Günlük özet saatini ayarla"},
+    {"command": "search", "description": "Ülke ve zaman aralığı seçip ilan ara"},
     {"command": "latest", "description": "Son ilanları göster"},
     {"command": "saved", "description": "Kaydedilen ilanları göster"},
     {"command": "hidden", "description": "Gizlenen ilanları göster"},
@@ -171,14 +173,20 @@ class Store:
         return chosen
 
     def latest(self, limit: int = 5, region: str = "turkmenistan",
-               chat_id: int | None = None) -> list[Job]:
+               chat_id: int | None = None, offset: int = 0,
+               country: str = "all", since: str = "") -> list[Job]:
         rows = self.db.execute(
             f"SELECT * FROM jobs WHERE {REGION_FILTERS[region]} "
             "ORDER BY posted_at DESC, found_at DESC"
         ).fetchall()
+        rows = [row for row in rows if (row["posted_at"] or row["found_at"])[:10] >= since
+                and in_country(self._job(row), country)]
         if chat_id is None:
-            return [self._job(row) for row in rows[:limit]]
-        return self._visible(chat_id, rows, limit)
+            return [self._job(row) for row in rows[offset:offset + limit]]
+        return self._visible(chat_id, rows, offset + limit)[offset:]
+
+    def first_found(self) -> str:
+        return self.db.execute("SELECT MIN(found_at) FROM jobs").fetchone()[0] or ""
 
     def pending(self, chat_id: int, limit: int = 20) -> list[Job]:
         rows = self.db.execute(f"""
@@ -365,7 +373,11 @@ class Telegram:
         self.call("sendMessage", payload)
 
     def answer_callback(self, callback_id: str) -> None:
-        self.call("answerCallbackQuery", {"callback_query_id": callback_id})
+        try:
+            self.call("answerCallbackQuery", {"callback_query_id": callback_id})
+        except RuntimeError as exc:
+            # Old buttons (e.g. after an outage) cannot be answered; still do the action.
+            LOG.info("Could not answer callback: %s", exc)
 
     def edit_job_buttons(self, chat_id: int, message_id: int, job: Job,
                          saved: bool, hidden: bool) -> None:
@@ -398,6 +410,23 @@ def region_buttons() -> list[list[dict]]:
             for region, label in REGION_NAMES.items()]
 
 
+def country_buttons() -> list[list[dict]]:
+    buttons = [{"text": label, "callback_data": f"country:{code}"}
+               for code, (label, _) in COUNTRIES.items()]
+    return [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+
+def ask_country(telegram: Telegram, chat_id: int) -> None:
+    telegram.message(chat_id, "🔎 Hangi ülkede iş arıyorsun?", buttons=country_buttons())
+
+
+def ask_period(telegram: Telegram, chat_id: int, country: str) -> None:
+    buttons = [{"text": label, "callback_data": f"list:{country}:{days}:0"}
+               for days, label in PERIODS.items()]
+    telegram.message(chat_id, f"{COUNTRIES[country][0]}: hangi zaman aralığı?",
+                     buttons=[buttons[:2], buttons[2:]])
+
+
 def job_action_buttons(job: Job, saved: bool, hidden: bool) -> list[dict]:
     key = f"{job.source}:{job.source_id}"
     return [
@@ -414,15 +443,32 @@ def send_job(store: Store, telegram: Telegram, chat_id: int, job: Job) -> None:
                                                  store.is_hidden(chat_id, job))])
 
 
+PAGE_SIZE = 10
+
+
 def send_latest(store: Store, telegram: Telegram, chat_id: int, region: str,
-                mark_existing: bool = False) -> None:
-    jobs = store.latest(5, region, chat_id)
+                mark_existing: bool = False, offset: int = 0, country: str = "",
+                days: int = 0) -> None:
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat() if days else ""
+    if country and offset == 0:
+        text = f"🔎 {COUNTRIES[country][0]} · son {PERIODS[days]}"
+        first = store.first_found()[:10]
+        if since < first:
+            text += f"\nBot ilanları {date.fromisoformat(first):%d.%m.%Y} tarihinden beri topluyor; daha eskisi eksik olabilir."
+        telegram.message(chat_id, text)
+    jobs = store.latest(PAGE_SIZE, region, chat_id, offset, country or "all", since)
     if not jobs:
-        telegram.message(chat_id, "Bu seçim için henüz ilan bulunamadı. Tarama devam ediyor.")
+        telegram.message(chat_id, "Bu seçim için henüz ilan bulunamadı. Tarama devam ediyor."
+                         if offset == 0 else "Başka ilan kalmadı.")
     else:
         for job in reversed(jobs):
             send_job(store, telegram, chat_id, job)
             store.mark_sent(chat_id, job)
+        if len(jobs) == PAGE_SIZE:
+            telegram.message(chat_id, f"{offset + len(jobs)} ilan gösterildi.", buttons=[[
+                {"text": f"▼ Daha fazla ({PAGE_SIZE})",
+                 "callback_data": (f"list:{country}:{days}" if country else f"more:{region}")
+                                  + f":{offset + PAGE_SIZE}"}]])
     if mark_existing:
         store.mark_all_seen(chat_id, region)
 
@@ -431,6 +477,11 @@ def select_region(store: Store, telegram: Telegram, chat_id: int, region: str) -
     store.subscribe(chat_id)
     store.set_region(chat_id, region)
     telegram.message(chat_id, f"Seçim: {REGION_NAMES[region]}. Yeni ilanlar bu seçimden gelecek.")
+    if region == "worldwide":
+        # The backlog is browsed by country, so it must not arrive as new alerts.
+        store.mark_all_seen(chat_id, region)
+        ask_country(telegram, chat_id)
+        return
     send_latest(store, telegram, chat_id, region, mark_existing=True)
 
 
@@ -494,14 +545,25 @@ def digest_summary(store: Store, chat_id: int) -> str:
 def scan(sources: Sources, store: Store, initial: bool) -> None:
     for name, pages in (("ayterek", 12 if initial else 3),
                         ("business", 20 if initial else 2)):
+        retry_key = f"retry_after_{name}"
+        try:
+            if time.time() < float(store.setting(retry_key, "0")):
+                continue
+        except ValueError:
+            pass
         try:
             found = getattr(sources, name)(pages)
             matches = [job for job in found if matches_developer_job(job)]
             inserted = store.save_jobs(matches)
             store.set_setting(f"last_scan_{name}", datetime.now(timezone.utc).isoformat())
+            store.set_setting(retry_key, "0")
             LOG.info("%s: checked %d ads, matched %d, new %d", name, len(found), len(matches), inserted)
         except (requests.RequestException, ValueError) as exc:
             LOG.warning("%s scan failed: %s", name, exc)
+            # The translation gateway can return 408 for hours; avoid retrying
+            # every 30 minutes while other sources continue normally.
+            delay = 6 * 3600 if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 408 else 3600
+            store.set_setting(retry_key, str(time.time() + delay))
 
 
 def deliver_pending(store: Store, telegram: Telegram) -> None:
@@ -534,6 +596,8 @@ def deliver_pending(store: Store, telegram: Telegram) -> None:
                 store.mark_digest(chat_id, day)
             except (requests.RequestException, RuntimeError, ValueError) as exc:
                 LOG.warning("Could not send digest to %s: %s", chat_id, exc)
+                if "Forbidden" in str(exc):
+                    store.pause(chat_id)
             continue
         for job in store.pending(chat_id):
             try:
@@ -542,6 +606,9 @@ def deliver_pending(store: Store, telegram: Telegram) -> None:
             except (requests.RequestException, RuntimeError, ValueError) as exc:
                 LOG.warning("Could not send %s/%s to %s: %s", job.source,
                             job.source_id, chat_id, exc)
+                if "Forbidden" in str(exc):
+                    # Blocked or deleted users would otherwise be retried every loop forever.
+                    store.pause(chat_id)
                 break
 
 
@@ -556,6 +623,25 @@ def handle_update(update: dict, store: Store, telegram: Telegram) -> None:
             if region in REGION_NAMES:
                 telegram.answer_callback(str(callback["id"]))
                 select_region(store, telegram, chat_id, region)
+        elif isinstance(chat_id, int) and chat.get("type") == "private" and data.startswith("more:"):
+            _, region, offset = (data.split(":", 2) + ["", ""])[:3]
+            if region in REGION_NAMES and offset.isdecimal():
+                telegram.answer_callback(str(callback["id"]))
+                send_latest(store, telegram, chat_id, region, offset=int(offset))
+        elif isinstance(chat_id, int) and chat.get("type") == "private" and data == "search":
+            telegram.answer_callback(str(callback["id"]))
+            ask_country(telegram, chat_id)
+        elif isinstance(chat_id, int) and chat.get("type") == "private" and data.startswith("country:"):
+            country = data.split(":")[1]
+            if country in COUNTRIES:
+                telegram.answer_callback(str(callback["id"]))
+                ask_period(telegram, chat_id, country)
+        elif isinstance(chat_id, int) and chat.get("type") == "private" and data.startswith("list:"):
+            _, country, days, offset = (data.split(":") + ["", "", ""])[:4]
+            if country in COUNTRIES and days in map(str, PERIODS) and offset.isdecimal():
+                telegram.answer_callback(str(callback["id"]))
+                send_latest(store, telegram, chat_id, "both", offset=int(offset),
+                            country=country, days=int(days))
         elif isinstance(chat_id, int) and chat.get("type") == "private":
             parts = data.split(":", 2)
             if len(parts) == 3 and parts[0] in {"save", "unsave", "hide", "restore"}:
@@ -586,8 +672,9 @@ def handle_update(update: dict, store: Store, telegram: Telegram) -> None:
         is_new = store.subscribe(chat_id)
         telegram.message(chat_id, "Yazılım iş ilanları için bildirimler açık.\n"
                          "/region: bölge · /filter: tercih · /digest: günlük özet\n"
-                         "/latest: son ilanlar · /saved: kaydedilenler · /pause: durdur",
-                         buttons=region_buttons())
+                         "/search: ülkeye göre ara · /latest: son ilanlar · /saved: kaydedilenler · /pause: durdur",
+                         buttons=region_buttons() + [[
+                             {"text": "🔎 İlan ara", "callback_data": "search"}]])
         if is_new:
             send_latest(store, telegram, chat_id, store.region(chat_id), mark_existing=True)
     elif command == "/region":
@@ -603,6 +690,8 @@ def handle_update(update: dict, store: Store, telegram: Telegram) -> None:
     elif command == "/pause":
         store.pause(chat_id)
         telegram.message(chat_id, "Bildirimler durduruldu. /resume ile yeniden açabilirsin.")
+    elif command == "/search":
+        ask_country(telegram, chat_id)
     elif command == "/latest":
         send_latest(store, telegram, chat_id, store.region(chat_id))
     elif command == "/filter":
@@ -727,6 +816,9 @@ def main() -> None:
                     handle_update(update, store, telegram)
                 except (requests.RequestException, RuntimeError, ValueError) as exc:
                     LOG.warning("Could not handle Telegram update: %s", exc)
+                except Exception:
+                    # Skip it: a crash here would replay the same update after every restart.
+                    LOG.exception("Telegram update %s failed", update.get("update_id"))
                 store.set_setting("telegram_offset", str(update["update_id"] + 1))
         except (requests.RequestException, RuntimeError, ValueError) as exc:
             LOG.warning("Telegram polling failed: %s", exc)

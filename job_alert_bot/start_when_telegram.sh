@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 
-project_root="/Users/dadebay/Developer/apps/projects/developer-job-alert-bot"
+# The folder can move: find the project from this script's own location.
+project_root="$(cd "$(dirname "$0")/.." && pwd)"
 python="$project_root/job_alert_bot/.venv/bin/python"
 
 # launchd keeps this small watcher alive. Once Telegram opens, it becomes
